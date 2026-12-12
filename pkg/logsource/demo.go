@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/user/log-explorer-tui/pkg/filterlang"
@@ -20,19 +21,33 @@ const (
 )
 
 // Demo is an offline Source with generated entries. It evaluates filters
-// locally with filterlang, so queries behave roughly like the real thing.
+// locally with filterlang, so queries behave roughly like the real thing,
+// and it keeps producing a few new entries every few seconds so that
+// follow mode has something to show.
 type Demo struct {
-	Latency  time.Duration
-	projects map[string][]map[string]any
+	Latency time.Duration
+	Now     func() time.Time
+
+	mu       sync.Mutex
+	projects map[string]*demoProject
+}
+
+type demoProject struct {
+	name     string
+	entries  []map[string]any // newest first
+	r        *rand.Rand
+	services []service
+	newest   time.Time
 }
 
 // NewDemo generates entries ending at now.
 func NewDemo(now time.Time) *Demo {
 	return &Demo{
 		Latency: 300 * time.Millisecond,
-		projects: map[string][]map[string]any{
-			DemoProject:        generate(DemoProject, now, 3000, 1),
-			DemoStagingProject: generate(DemoStagingProject, now, 400, 2),
+		Now:     time.Now,
+		projects: map[string]*demoProject{
+			DemoProject:        newDemoProject(DemoProject, now, 3000, 1),
+			DemoStagingProject: newDemoProject(DemoStagingProject, now, 400, 2),
 		},
 	}
 }
@@ -42,7 +57,8 @@ func (d *Demo) ListProjects(ctx context.Context) ([]string, error) {
 	return []string{DemoProject, DemoStagingProject, DemoNoAccess, DemoOverQuota}, nil
 }
 
-// Query implements Source.
+// Query implements Source. The page token is the timestamp of the last
+// entry returned; the next page continues with older entries.
 func (d *Demo) Query(ctx context.Context, req Request) (Page, error) {
 	select {
 	case <-time.After(d.Latency):
@@ -57,7 +73,14 @@ func (d *Demo) Query(ctx context.Context, req Request) (Page, error) {
 	case DemoOverQuota:
 		return Page{}, Classify(`ERROR: (gcloud.logging.read) RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'Read requests' of service 'logging.googleapis.com'.`)
 	}
-	entries, ok := d.projects[req.Project]
+	d.mu.Lock()
+	p, ok := d.projects[req.Project]
+	var entries []map[string]any
+	if ok {
+		p.extend(d.Now())
+		entries = p.entries
+	}
+	d.mu.Unlock()
 	if !ok {
 		return Page{}, Classify(fmt.Sprintf("ERROR: (gcloud.logging.read) NOT_FOUND: project %q not found", req.Project))
 	}
@@ -65,23 +88,96 @@ func (d *Demo) Query(ctx context.Context, req Request) (Page, error) {
 	if err != nil {
 		return Page{}, invalidFilter("%v", err)
 	}
-	start, _ := strconv.Atoi(req.PageToken)
+	var before time.Time
+	if req.PageToken != "" {
+		if before, err = time.Parse(time.RFC3339Nano, req.PageToken); err != nil {
+			return Page{}, &Error{Kind: KindUnknown, Title: "Bad page token", Detail: err.Error()}
+		}
+	}
 	size := req.PageSize
 	if size <= 0 {
 		size = 100
 	}
 	page := Page{}
-	for i := start; i < len(entries); i++ {
-		if !expr.Match(entries[i]) {
+	for _, m := range entries {
+		if !before.IsZero() && !entryTime(m).Before(before) {
+			continue
+		}
+		if !expr.Match(m) {
 			continue
 		}
 		if len(page.Entries) == size {
-			page.NextPageToken = strconv.Itoa(i)
+			last := page.Entries[size-1].Timestamp
+			page.NextPageToken = last.UTC().Format(time.RFC3339Nano)
 			break
 		}
-		page.Entries = append(page.Entries, EntryFromMap(entries[i]))
+		page.Entries = append(page.Entries, EntryFromMap(m))
 	}
 	return page, nil
+}
+
+func entryTime(m map[string]any) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, str(m["timestamp"]))
+	return t
+}
+
+func newDemoProject(name string, now time.Time, n int, seed uint64) *demoProject {
+	p := &demoProject{name: name, r: rand.New(rand.NewPCG(seed, 42)), services: demoServices(name), newest: now.Add(-2 * time.Second)}
+	// Gaps grow with age: seconds apart in the last hour, minutes later, so
+	// the default "last 1h" range has plenty to show.
+	t := p.newest
+	for i := 0; i < n; i++ {
+		p.entries = append(p.entries, p.entry(t))
+		gap := time.Duration(p.r.IntN(20)+1) * time.Second
+		if now.Sub(t) > time.Hour {
+			gap = time.Duration(p.r.IntN(240)+30) * time.Second
+		}
+		t = t.Add(-gap - time.Duration(p.r.IntN(1000))*time.Millisecond)
+	}
+	return p
+}
+
+// extend adds live entries between the newest one and now.
+func (p *demoProject) extend(now time.Time) {
+	var fresh []map[string]any
+	for t := p.newest.Add(time.Duration(p.r.IntN(4000)+1500) * time.Millisecond); t.Before(now); t = t.Add(time.Duration(p.r.IntN(4000)+1500) * time.Millisecond) {
+		fresh = append([]map[string]any{p.entry(t)}, fresh...)
+		p.newest = t
+	}
+	if len(fresh) > 0 {
+		p.entries = append(fresh, p.entries...)
+	}
+}
+
+func (p *demoProject) entry(t time.Time) map[string]any {
+	r := p.r
+	total := 0
+	for _, s := range p.services {
+		total += s.weight
+	}
+	pick := r.IntN(total)
+	var s service
+	for _, c := range p.services {
+		if pick < c.weight {
+			s = c
+			break
+		}
+		pick -= c.weight
+	}
+	e := map[string]any{
+		"insertId":         fmt.Sprintf("%016x", r.Uint64())[:14],
+		"timestamp":        t.UTC().Format(time.RFC3339Nano),
+		"receiveTimestamp": t.Add(time.Duration(r.IntN(900)+50) * time.Millisecond).UTC().Format(time.RFC3339Nano),
+		"logName":          fmt.Sprintf("projects/%s/logs/%s", p.name, s.logName),
+		"resource":         s.resource(r),
+		"severity":         "INFO",
+	}
+	if r.IntN(3) > 0 {
+		e["trace"] = fmt.Sprintf("projects/%s/traces/%016x%016x", p.name, r.Uint64(), r.Uint64())
+		e["spanId"] = fmt.Sprintf("%016x", r.Uint64())
+	}
+	s.gen(r, e)
+	return e
 }
 
 type service struct {
@@ -90,52 +186,6 @@ type service struct {
 	logName  string
 	weight   int
 	gen      func(r *rand.Rand, e map[string]any)
-}
-
-// generate builds n entries, newest first, denser toward now so that the
-// default "last 1h" range has plenty to show.
-func generate(project string, now time.Time, n int, seed uint64) []map[string]any {
-	r := rand.New(rand.NewPCG(seed, 42))
-	services := demoServices(project)
-	total := 0
-	for _, s := range services {
-		total += s.weight
-	}
-	out := make([]map[string]any, 0, n)
-	t := now.Add(-2 * time.Second)
-	for i := 0; i < n; i++ {
-		// Gaps grow with age: seconds apart in the last hour, minutes later.
-		gap := time.Duration(r.IntN(20)+1) * time.Second
-		if now.Sub(t) > time.Hour {
-			gap = time.Duration(r.IntN(240)+30) * time.Second
-		}
-		t = t.Add(-gap - time.Duration(r.IntN(1000))*time.Millisecond)
-
-		pick := r.IntN(total)
-		var s service
-		for _, c := range services {
-			if pick < c.weight {
-				s = c
-				break
-			}
-			pick -= c.weight
-		}
-		e := map[string]any{
-			"insertId":         fmt.Sprintf("%x", r.Uint64())[:14],
-			"timestamp":        t.UTC().Format(time.RFC3339Nano),
-			"receiveTimestamp": t.Add(time.Duration(r.IntN(900)+50) * time.Millisecond).UTC().Format(time.RFC3339Nano),
-			"logName":          fmt.Sprintf("projects/%s/logs/%s", project, s.logName),
-			"resource":         s.resource(r),
-			"severity":         "INFO",
-		}
-		if r.IntN(3) > 0 {
-			e["trace"] = fmt.Sprintf("projects/%s/traces/%032x", project, r.Uint64())
-			e["spanId"] = fmt.Sprintf("%016x", r.Uint64())
-		}
-		s.gen(r, e)
-		out = append(out, e)
-	}
-	return out
 }
 
 func oneOf[T any](r *rand.Rand, xs ...T) T { return xs[r.IntN(len(xs))] }
@@ -353,15 +403,22 @@ func genFunction(r *rand.Rand, e map[string]any) {
 	e["textPayload"] = fmt.Sprintf("Sent order confirmation to customer c_%05d via sendgrid (message id %x)", r.IntN(99999), r.Uint32())
 }
 
+var auditEvents = []struct{ service, method, resource, resType string }{
+	{"storage.googleapis.com", "storage.buckets.update", "projects/_/buckets/shop-images", "gcs_bucket"},
+	{"compute.googleapis.com", "v1.compute.instances.stop", "projects/demo/zones/europe-west1-b/instances/db-proxy-1", "gce_instance"},
+	{"k8s.io", "io.k8s.apps.v1.deployments.patch", "apps/v1/namespaces/shop/deployments/checkout", "k8s_cluster"},
+	{"cloudresourcemanager.googleapis.com", "SetIamPolicy", "projects/demo", "project"},
+}
+
 func genAudit(r *rand.Rand, e map[string]any) {
+	ev := auditEvents[r.IntN(len(auditEvents))]
 	e["severity"] = "NOTICE"
-	method := oneOf(r, "storage.buckets.update", "v1.compute.instances.stop", "io.k8s.apps.v1.deployments.patch", "SetIamPolicy")
+	e["resource"].(map[string]any)["type"] = ev.resType
 	e["protoPayload"] = map[string]any{
-		"@type":       "type.googleapis.com/google.cloud.audit.AuditLog",
-		"methodName":  method,
-		"serviceName": oneOf(r, "storage.googleapis.com", "compute.googleapis.com", "k8s.io"),
-		"resourceName": oneOf(r, "projects/_/buckets/shop-images", "projects/demo/zones/europe-west1-b/instances/db-proxy-1",
-			"apps/v1/namespaces/shop/deployments/checkout"),
+		"@type":              "type.googleapis.com/google.cloud.audit.AuditLog",
+		"methodName":         ev.method,
+		"serviceName":        ev.service,
+		"resourceName":       ev.resource,
 		"authenticationInfo": map[string]any{"principalEmail": oneOf(r, "alice@example.com", "deploy-bot@demo.iam.gserviceaccount.com")},
 		"requestMetadata":    map[string]any{"callerIp": "198.51.100.7", "callerSuppliedUserAgent": "google-cloud-sdk gcloud/502.0.0"},
 		"status":             map[string]any{},
@@ -371,8 +428,8 @@ func genAudit(r *rand.Rand, e map[string]any) {
 func genPostgres(r *rand.Rand, e map[string]any) {
 	switch n := r.IntN(10); {
 	case n < 6:
-		e["textPayload"] = fmt.Sprintf("2026-12-12 10:%02d:%02d.%03d UTC [%d]: [1-1] db=orders,user=checkout LOG:  duration: %d.%03d ms  statement: SELECT o.id, o.status, o.total FROM orders o WHERE o.customer_id = $1 ORDER BY o.created_at DESC LIMIT 20",
-			r.IntN(60), r.IntN(60), r.IntN(1000), r.IntN(90000)+1000, r.IntN(3000), r.IntN(1000))
+		e["textPayload"] = fmt.Sprintf("%s UTC [%d]: [1-1] db=orders,user=checkout LOG:  duration: %d.%03d ms  statement: SELECT o.id, o.status, o.total FROM orders o WHERE o.customer_id = $1 ORDER BY o.created_at DESC LIMIT 20",
+			entryTime(e).Format("2006-01-02 15:04:05.000"), r.IntN(90000)+1000, r.IntN(3000), r.IntN(1000))
 	case n < 9:
 		e["textPayload"] = "checkpoint complete: wrote 1832 buffers (11.2%); 0 WAL file(s) added, 0 removed, 3 recycled"
 	default:

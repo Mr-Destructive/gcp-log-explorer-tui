@@ -290,7 +290,7 @@ func valueItems(field, op, prefix string, vocab *Vocabulary, now time.Time) []It
 		switch {
 		case v == "*":
 			detail = "field is present"
-		case vocab != nil && vocab.hasValue(field, v):
+		case field != "severity" && vocab != nil && vocab.hasValue(field, v):
 			detail = "seen in results"
 		}
 		items = append(items, Item{Label: v, Insert: QuoteValue(v) + " ", Detail: detail, Kind: ItemValue})

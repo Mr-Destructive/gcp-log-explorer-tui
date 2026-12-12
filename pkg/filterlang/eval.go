@@ -105,7 +105,7 @@ func (p *parser) parseOr() (Expr, error) {
 func (p *parser) parseUnary() (Expr, error) {
 	t := p.peek()
 	if t == nil {
-		return nil, fmt.Errorf("unexpected end of filter")
+		return nil, fmt.Errorf("the query ends where a term was expected")
 	}
 	switch {
 	case t.Kind == Minus || (t.Kind == Keyword && t.Text == "NOT"):
@@ -122,7 +122,7 @@ func (p *parser) parseUnary() (Expr, error) {
 			return nil, err
 		}
 		if c := p.peek(); c == nil || c.Kind != RParen {
-			return nil, fmt.Errorf("missing closing parenthesis")
+			return nil, fmt.Errorf("missing closing parenthesis for the one at position %d", t.Start+1)
 		}
 		p.pos++
 		return inner, nil
@@ -143,9 +143,11 @@ func (p *parser) parseUnary() (Expr, error) {
 		p.pos++
 		return textExpr(strings.ToLower(unquote(t.Text))), nil
 	case t.Kind == Keyword:
-		return nil, fmt.Errorf("unexpected %s", t.Text)
+		return nil, fmt.Errorf("unexpected %s at position %d", t.Text, t.Start+1)
+	case t.Kind == RParen:
+		return nil, fmt.Errorf("empty or unbalanced parentheses at position %d", t.Start+1)
 	}
-	return nil, fmt.Errorf("unexpected %q", t.Text)
+	return nil, fmt.Errorf("unexpected %q at position %d", t.Text, t.Start+1)
 }
 
 func unquote(s string) string {

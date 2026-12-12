@@ -1,289 +1,222 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
-	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/user/log-explorer-tui/pkg/config"
 	"github.com/user/log-explorer-tui/pkg/logsource"
-	"github.com/user/log-explorer-tui/pkg/models"
-	"github.com/user/log-explorer-tui/pkg/query"
 	"github.com/user/log-explorer-tui/pkg/ui"
 )
 
 func main() {
-	linkFlag := flag.String("link", "", "Load shared link/project:filter at startup")
-	demoFlag := flag.Bool("demo", false, "Use generated demo logs instead of gcloud")
+	projectFlag := flag.String("project", "", "GCP project id (default: last used, $GOOGLE_CLOUD_PROJECT, or gcloud config)")
+	queryFlag := flag.String("query", "", "initial Logging filter, e.g. 'severity>=ERROR'")
+	rangeFlag := flag.String("range", "1h", "initial time range ending now, e.g. 15m, 6h, 7d")
+	linkFlag := flag.String("link", "", "load a Cloud Console link or project:filter string at startup")
+	demoFlag := flag.Bool("demo", false, "use generated demo logs instead of gcloud (no GCP access needed)")
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: log-explorer [flags]\n\nBrowse Cloud Logging entries in the terminal. Press ? inside for keys.\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
-	// Phase 1: Bootstrap
-	// Load configuration
+	rng, err := parseRange(*rangeFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
 	cfg, err := config.LoadConfig()
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		fmt.Fprintf(os.Stderr, "warning: could not read config: %v\n", err)
 	}
-
-	// Load state
 	state, err := config.LoadState()
 	if err != nil {
-		log.Fatalf("Failed to load state: %v", err)
+		fmt.Fprintf(os.Stderr, "warning: could not read saved state: %v\n", err)
 	}
 
-	// Initialize app state
-	appState := initializeAppState(cfg, state)
+	opts := ui.Options{
+		Query: strings.TrimSpace(*queryFlag),
+		Range: rng,
+	}
 
-	linkValue := strings.TrimSpace(*linkFlag)
-	linkedQuery := models.Query{}
-	linkedFilterState := models.FilterState{}
-	linkProvided := false
-	if linkValue != "" {
-		parser := ui.NewShareLinkGenerator("")
-		queryFromLink, filterFromLink, err := parser.DecodeAnyLink(linkValue)
+	linkProject := ""
+	if link := strings.TrimSpace(*linkFlag); link != "" {
+		q, fs, err := ui.NewShareLinkGenerator("").DecodeAnyLink(link)
 		if err != nil {
-			log.Printf("Warning: failed to parse --link: %v", err)
+			opts.Notice = "Could not read --link: " + err.Error()
 		} else {
-			linkProvided = true
-			linkedQuery = queryFromLink
-			linkedFilterState = ui.NormalizeLoadedFilterState(filterFromLink)
+			fs = ui.NormalizeLoadedFilterState(fs)
+			linkProject = q.Project
+			opts.Query = strings.TrimSpace(q.Filter)
+			if !fs.TimeRange.Start.IsZero() {
+				opts.Range = ui.TimeRange{From: fs.TimeRange.Start, To: fs.TimeRange.End}
+			}
 		}
 	}
 
-	var demo *logsource.Demo
+	history, _ := config.LoadQueryHistory()
+	maxHistory := cfg.MaxHistoryEntries
+	if maxHistory <= 0 {
+		maxHistory = 200
+	}
+	opts.History = historyFilters(history)
+	opts.SaveHistory = func(query, project string) error {
+		history = config.AddQueryToHistory(history, query, project, maxHistory)
+		return config.SaveQueryHistory(history)
+	}
+
 	if *demoFlag {
-		demo = logsource.NewDemo(time.Now())
-		appState.CurrentProject = logsource.DemoProject
+		opts.Source = logsource.NewDemo(time.Now())
+		opts.Project = logsource.DemoProject
+		opts.Demo = true
+		opts.SaveHistory = nil // keep demo queries out of the real history
+	} else {
+		opts.Source = logsource.Gcloud{}
+		opts.Project = strings.TrimSpace(*projectFlag)
+		if opts.Project == "" {
+			opts.Project = resolveStartupProject(state.CurrentProject, os.Getenv("GOOGLE_CLOUD_PROJECT"), getGcloudProject(), linkProject)
+		}
+		opts.Projects = knownProjects(state.CurrentProject, history)
 	}
 
-	// Attempt authentication / project resolution
-	projectID := resolveStartupProject(
-		appState.CurrentProject,
-		os.Getenv("GOOGLE_CLOUD_PROJECT"),
-		getGcloudProject(),
-		linkedQuery.Project,
-	)
-
-	if projectID == "" {
-		fmt.Println("Error: No project ID found.")
-		fmt.Println("Please set default GCP project:")
-		fmt.Println("\n  gcloud config set project PROJECT_ID")
-		fmt.Println("\nOr set environment variable:")
-		fmt.Println("  export GOOGLE_CLOUD_PROJECT=your-project-id")
+	app := ui.New(opts)
+	final, err := tea.NewProgram(app, tea.WithAltScreen()).Run()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-
-	// Note: Using gcloud CLI directly, so we don't need the Go logging client
-	// This avoids ADC credential issues
-	appState.CurrentProject = projectID
-	appState.IsReady = true
-
-	// Phase 2: Start TUI
-	// Build initial startup filter for the past day; execution happens in TUI Init().
-	oneDayAgo := time.Now().AddDate(0, 0, -1)
-	filter := fmt.Sprintf(`timestamp>="%s"`, oneDayAgo.Format(time.RFC3339))
-
-	if linkProvided {
-		if strings.TrimSpace(linkedQuery.Project) != "" {
-			appState.CurrentProject = strings.TrimSpace(linkedQuery.Project)
+	if a, ok := final.(*ui.App); ok && !*demoFlag && a.Project() != "" {
+		state.CurrentProject = a.Project()
+		if err := config.SaveState(state); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not save state: %v\n", err)
 		}
-		if strings.TrimSpace(linkedQuery.Filter) != "" {
-			filter = linkedQuery.Filter
-			appState.CurrentQuery.Filter = linkedQuery.Filter
-		}
-		appState.FilterState = linkedFilterState
-	}
-
-	// Save updated state after all startup overrides have been applied.
-	state.CurrentProject = appState.CurrentProject
-	if err := config.SaveState(state); err != nil {
-		log.Printf("Warning: Failed to save state: %v", err)
-	}
-
-	// Create and run the app
-	app := ui.NewApp(&appState)
-	app.SetVimMode(cfg.VimMode)
-	historyStore, err := config.LoadQueryHistory()
-	if err == nil {
-		historyFilters := make([]string, 0, len(historyStore.Queries))
-		seen := map[string]bool{}
-		for _, q := range historyStore.Queries {
-			filter := strings.TrimSpace(q.Filter)
-			if filter == "" || seen[filter] {
-				continue
-			}
-			seen[filter] = true
-			historyFilters = append(historyFilters, filter)
-		}
-		app.SetQueryHistory(historyFilters)
-	}
-	app.SetQueryHistoryPersistFn(func(filter, project string) error {
-		historyStore = config.AddQueryToHistory(historyStore, filter, project, cfg.MaxHistoryEntries)
-		return config.SaveQueryHistory(historyStore)
-	})
-	libraryStore, err := config.LoadQueryLibrary()
-	if err == nil {
-		app.SetQueryLibrary(libraryStore.Queries)
-	}
-	app.SetQueryLibraryPersistFn(func(entries []config.SavedQueryRecord) error {
-		libraryStore = config.QueryLibrary{Queries: entries}
-		return config.SaveQueryLibrary(libraryStore)
-	})
-	cacheStore, err := config.LoadQueryResultCache()
-	if err == nil {
-		app.SetQueryCacheEntries(cacheStore.Entries)
-	}
-	app.SetQueryCachePersistFn(func(entries []config.CachedQueryRecord) error {
-		cacheStore = config.QueryResultCache{Entries: entries}
-		return config.SaveQueryResultCache(cacheStore)
-	})
-
-	// Set up query executor that uses gcloud CLI
-	app.SetQueryExecutor(func(filter string) ([]models.LogEntry, error) {
-		if demo != nil {
-			page, err := demo.Query(context.Background(), logsource.Request{Project: appState.CurrentProject, Filter: filter, PageSize: 100})
-			return page.Entries, err
-		}
-		queryCtx, queryCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer queryCancel()
-		project := strings.TrimSpace(appState.CurrentProject)
-		if project == "" {
-			project = projectID
-		}
-		executor := query.NewExecutor(nil, project, 30*time.Second)
-
-		req := query.ExecuteRequest{
-			Filter:   filter,
-			PageSize: 100,
-			OrderBy:  "timestamp desc",
-		}
-		resp, err := executor.ExecuteUsingGcloud(queryCtx, req)
-		if err != nil {
-			return []models.LogEntry{}, err
-		}
-		return resp.Entries, nil
-	})
-	app.SetProjectLister(func() ([]string, error) {
-		listCtx, listCancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer listCancel()
-		cmd := exec.CommandContext(listCtx, "gcloud", "projects", "list", "--format=value(projectId)")
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, err
-		}
-		lines := strings.Split(string(out), "\n")
-		seen := map[string]bool{}
-		projects := make([]string, 0, len(lines))
-		for _, line := range lines {
-			project := strings.TrimSpace(line)
-			if project == "" || seen[project] {
-				continue
-			}
-			seen[project] = true
-			projects = append(projects, project)
-		}
-		sort.Strings(projects)
-		return projects, nil
-	})
-	app.SetStartupFilter(filter)
-
-	if err := tea.NewProgram(app, tea.WithAltScreen()).Start(); err != nil {
-		fmt.Printf("Error running app: %v\n", err)
-		os.Exit(1)
 	}
 }
 
+// parseRange accepts Go durations plus a day suffix (7d).
+func parseRange(s string) (ui.TimeRange, error) {
+	d, err := time.ParseDuration(s)
+	var days int
+	if n, scanErr := fmt.Sscanf(s, "%dd", &days); scanErr == nil && n == 1 && fmt.Sprintf("%dd", days) == s {
+		d, err = time.Duration(days)*24*time.Hour, nil
+	}
+	if err != nil || d <= 0 {
+		return ui.TimeRange{}, fmt.Errorf("invalid --range %q: use a duration like 15m, 1h or 7d", s)
+	}
+	return ui.TimeRange{Last: d}, nil
+}
+
+func historyFilters(h config.QueryHistory) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, q := range h.Queries {
+		f := strings.TrimSpace(q.Filter)
+		if f != "" && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// knownProjects lists projects from the gcloud config, the environment and
+// query history, for the project picker.
+func knownProjects(saved string, h config.QueryHistory) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if p = strings.TrimSpace(p); p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	add(saved)
+	add(os.Getenv("GOOGLE_CLOUD_PROJECT"))
+	add(os.Getenv("CLOUDSDK_CORE_PROJECT"))
+	for _, p := range gcloudConfigProjects() {
+		add(p)
+	}
+	for _, q := range h.Queries {
+		add(q.Project)
+	}
+	return out
+}
+
 func resolveStartupProject(stateProject, envProject, gcloudProject, linkProject string) string {
-	if p := strings.TrimSpace(linkProject); p != "" {
-		return p
-	}
-	if p := strings.TrimSpace(stateProject); p != "" {
-		return p
-	}
-	if p := strings.TrimSpace(envProject); p != "" {
-		return p
-	}
-	if p := strings.TrimSpace(gcloudProject); p != "" {
-		return p
+	for _, p := range []string{linkProject, stateProject, envProject, gcloudProject} {
+		if p = strings.TrimSpace(p); p != "" {
+			return p
+		}
 	}
 	return ""
 }
 
-// getGcloudProject reads the default project from gcloud config
-func getGcloudProject() string {
+func gcloudConfigDir() string {
+	if dir := os.Getenv("CLOUDSDK_CONFIG"); dir != "" {
+		return dir
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
+	return filepath.Join(home, ".config", "gcloud")
+}
 
-	// Try the active configuration file
-	configPath := filepath.Join(home, ".config", "gcloud", "configurations", "config_default")
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		// Fall back to properties file
-		configPath = filepath.Join(home, ".config", "gcloud", "properties")
-		data, err = os.ReadFile(configPath)
-		if err != nil {
-			return ""
-		}
+// getGcloudProject reads the active gcloud configuration's project without
+// running gcloud.
+func getGcloudProject() string {
+	dir := gcloudConfigDir()
+	if dir == "" {
+		return ""
 	}
-
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "project") {
-			// Handle both "project =" and "project=" formats
-			if strings.Contains(line, "=") {
-				parts := strings.Split(line, "=")
-				if len(parts) == 2 {
-					project := strings.TrimSpace(parts[1])
-					if project != "" {
-						return project
-					}
-				}
+	active := "default"
+	if b, err := os.ReadFile(filepath.Join(dir, "active_config")); err == nil && strings.TrimSpace(string(b)) != "" {
+		active = strings.TrimSpace(string(b))
+	}
+	for _, path := range []string{
+		filepath.Join(dir, "configurations", "config_"+active),
+		filepath.Join(dir, "properties"),
+	} {
+		if b, err := os.ReadFile(path); err == nil {
+			if p := parseProjectFromGcloudConfig(string(b)); p != "" {
+				return p
 			}
 		}
 	}
-
 	return ""
 }
 
-// initializeAppState creates initial app state from config and saved state
-func initializeAppState(cfg config.Config, state config.State) models.AppState {
-	return models.AppState{
-		CurrentProject: state.CurrentProject,
-		CurrentQuery: models.Query{
-			Filter:  state.LastQuery,
-			Project: state.CurrentProject,
-		},
-		FilterState: models.FilterState{
-			TimeRange: models.TimeRange{
-				Preset: "24h",
-			},
-			Severity: models.SeverityFilter{
-				Mode: "individual",
-			},
-			CustomFilters: make(map[string]string),
-		},
-		LogListState: models.LogListState{
-			Logs:            []models.LogEntry{},
-			PaginationState: models.PaginationState{},
-		},
-		StreamState: models.StreamState{
-			Enabled:         false,
-			RefreshInterval: time.Duration(cfg.StreamRefreshMs) * time.Millisecond,
-		},
-		UIState: models.UIState{
-			FocusedPane: "logs",
-			ActiveModal: "none",
-		},
-		IsReady: false,
+// gcloudConfigProjects returns the project of every gcloud configuration.
+func gcloudConfigProjects() []string {
+	dir := gcloudConfigDir()
+	if dir == "" {
+		return nil
 	}
+	var out []string
+	paths, _ := filepath.Glob(filepath.Join(dir, "configurations", "config_*"))
+	for _, path := range append(paths, filepath.Join(dir, "properties")) {
+		if b, err := os.ReadFile(path); err == nil {
+			if p := parseProjectFromGcloudConfig(string(b)); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func parseProjectFromGcloudConfig(contents string) string {
+	for _, line := range strings.Split(contents, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && strings.TrimSpace(key) == "project" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }

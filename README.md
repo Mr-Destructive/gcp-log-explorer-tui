@@ -16,7 +16,7 @@ A modern terminal user interface for Google Cloud Platform's Cloud Logging servi
 ## Installation
 
 ### Prerequisites
-- Go 1.21+ (to build from source)
+- Go 1.24+ (to build from source; see `go.mod`)
 - `gcloud` CLI configured with valid credentials
 - GCP project with Cloud Logging enabled
 

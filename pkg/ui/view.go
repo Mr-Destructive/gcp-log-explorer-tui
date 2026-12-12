@@ -482,7 +482,7 @@ func (a *App) overlayBox() []string {
 			body = append(body, "", a.spin.View()+th.dim.Render(" listing projects..."))
 		}
 	case overlayHelp:
-		title = "Keys"
+		title = "Keys (Esc closes)"
 		all := helpLines(th)
 		rows := max(3, a.height-6)
 		a.helpScroll = max(0, min(a.helpScroll, len(all)-rows))

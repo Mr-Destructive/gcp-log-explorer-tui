@@ -1,17 +1,8 @@
 # GCP Log Explorer TUI
 
-A modern terminal user interface for Google Cloud Platform's Cloud Logging service. Built with Go and Bubble Tea, this tool provides a fast, intuitive way to explore, filter, and analyze GCP logs directly from your terminal.
-
-## Features
-
-- 🚀 **Fast & Responsive**: Vim-keybindings for power users
-- 🔍 **Advanced Filtering**: Time ranges, severity levels, and custom filters
-- 📊 **Log Timeline**: Visual timeline of log distribution
-- 💾 **Query History**: Save and reuse your favorite queries
-- 📋 **Export Options**: Export logs as CSV or JSON
-- 🔄 **Streaming Mode**: Real-time log monitoring
-- ⌨️ **Vim Keybindings**: Navigate and act like a vim power user
-- 🎯 **Project Switching**: Seamlessly switch between GCP projects
+A terminal UI for reading Google Cloud Logging entries. Write a filter with
+completion, scroll through the results, open an entry to see its full payload.
+It uses your existing `gcloud` login.
 
 ## Installation
 
@@ -68,67 +59,138 @@ go build -o log-explorer ./cmd/main
 
 ## Usage
 
-### Basic Commands
-
 ```bash
-log-explorer
+log-explorer                       # last hour of logs from your default project
+log-explorer --project my-proj --range 24h --query 'severity>=ERROR'
+log-explorer --link 'https://console.cloud.google.com/logs/query?project=p&query=...'
+log-explorer --demo                # generated logs, no GCP access needed
 ```
 
-Once running, use these keybindings:
+Flags:
 
-#### Navigation
+| Flag | Meaning |
+|------|---------|
+| `--project` | Project id. Default: the last one used, then `$GOOGLE_CLOUD_PROJECT`, then the active gcloud config. |
+| `--range` | Time range ending now, e.g. `15m`, `6h`, `7d`. Default `1h`. |
+| `--query` | Initial filter in the Logging query language. |
+| `--link` | Load a Cloud Console link or a `project:filter` string. |
+| `--demo` | Use generated demo logs. Projects `demo-no-access` and `demo-over-quota` show the error screens. |
+
+### Screen
+
+```
+ GCP Logs   p my-project   t Last 1 hour   s all levels   z UTC        ? help
+╭─ Query ────────────────────────────────────────────────────── / to edit ╮
+│ severity>=WARNING resource.type="k8s_container"                         │
+╰─────────────────────────────────────────────────────────────────────────╯
+  TIME          SEV    RESOURCE        SUMMARY
+> 12:30:13.130  WARN   k8s/payments    stripe webhook signature mismatch
+  12:26:16.326  CRIT   k8s/payments    panic: runtime error: inval… (+10 lines)
+  12:25:34.139  ERROR  k8s/api-gateway POST /api/v1/cart 502
+ 33 entries · 300ms                                                   1/33
+ / query   ↑↓ move   Enter open   t time   s severity   ? help   q quit
+```
+
+The top line shows the project, time range, severity floor and time zone, each
+with the key that changes it. The bottom line always lists the keys that work
+right now. Press `?` for all keys.
+
+### Keys
+
+Results:
+
 | Key | Action |
 |-----|--------|
-| `h/l` | Move between panes |
-| `j/k` | Scroll logs up/down |
-| `g` | Jump to top |
-| `G` | Jump to bottom |
-| `Ctrl+f` | Page down |
-| `Ctrl+b` | Page up |
+| `/` or `Tab` | Edit the query |
+| `↑` `↓` / `j` `k` | Move. `PgUp` `PgDn`, `g` `G` for page and first/last. Older entries load as you scroll. |
+| `Enter` | Open the entry |
+| `r` | Run the query again |
+| `t` | Time range: presets or a custom from/to |
+| `s` | Minimum severity |
+| `p` | Project (type to filter, or type a new id) |
+| `f` | Follow: check for new entries every 5 seconds |
+| `z` | Switch between UTC and local time |
+| `y` / `Y` | Copy the payload / the whole entry as JSON |
+| `L` | Copy a Cloud Console link for the query |
+| `Esc` | Cancel a running query |
+| `q` | Quit (`Ctrl+C` works everywhere) |
 
-#### Actions
+Query editor:
+
 | Key | Action |
 |-----|--------|
-| `q` | Write/edit query |
-| `/` | Search logs |
-| `t` | Time range picker |
-| `f` | Severity filter |
-| `e` | Export logs |
-| `s` | Share link |
-| `m` | Stream toggle |
-| `Enter` | Expand log details |
-| `Esc` | Close modal |
-| `?` | Help |
-| `:q` | Quit |
+| `Enter` | Run the query and move to the results |
+| `Alt+Enter` or `Ctrl+J` | New line |
+| `Tab` | Complete fields, operators and values. Values include severities, resource types, recent timestamps, and labels and log names seen in the results. |
+| `↑` `↓` | Previous / next query from history (`Ctrl+P` / `Ctrl+N`) |
+| `Ctrl+W` `Ctrl+U` `Ctrl+K` | Delete word / to line start / to line end |
+| `Esc` | Close the completion list, or go back to the results |
 
-### Authentication
+Pasting a Cloud Console link into the editor and pressing `Enter` loads its
+project and query.
 
-The tool uses your existing `gcloud` CLI configuration:
+Entry view:
+
+| Key | Action |
+|-----|--------|
+| `↑` `↓` `PgUp` `PgDn` | Scroll |
+| `←` `→` | Previous / next entry |
+| `J` | Show the whole entry as JSON |
+| `y` `Y` `L` | Copy payload, JSON, or a Console link to this entry |
+| `Esc` | Back to the results |
+
+Copying uses `pbcopy`, `wl-copy`, `xclip` or `xsel` when available, and
+otherwise the terminal's OSC 52 escape (works over SSH in most terminals; in
+tmux set `set-clipboard on`).
+
+### Example session
+
+1. `log-explorer`. The last hour of logs appears, newest first.
+2. Press `s`, pick `ERROR`. Only errors are shown.
+3. Press `/`, type `res`, press `Tab` to complete `resource.type`, pick `=`,
+   then pick `k8s_container`. Type `timeout` and press `Enter`.
+4. Press `Enter` on a row to read the full entry, `y` to copy its payload.
+5. Press `Esc`, then `t` and `5` to widen the range to 24 hours.
+6. Press `q` to quit. Next time, `↑` in the editor brings the query back.
+
+### Filter syntax
+
+The query is sent to Cloud Logging as is, combined with the time range and
+severity floor. If your query has its own `timestamp` condition, the time
+range picker is ignored.
+
+```
+severity>=ERROR
+resource.type="cloud_run_revision" resource.labels.service_name="frontend"
+jsonPayload.message:"timeout"
+"connection refused"
+labels."k8s-pod/app"=checkout OR -httpRequest.status<500
+```
+
+`:` means "contains", a quoted string on its own searches every field, and
+terms next to each other are joined with `AND`.
+
+### Authentication and errors
+
+The tool runs `gcloud logging read`, so it uses whatever account `gcloud` is
+logged in with:
 
 ```bash
-# Set your GCP project
-gcloud config set project YOUR_PROJECT_ID
-
-# Or use environment variable
-export GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
-
-# Ensure you're authenticated
 gcloud auth login
+gcloud config set project YOUR_PROJECT_ID
 ```
 
-### Configuration
+Missing project, login, permission and quota problems are shown inside the UI
+with the command or key that fixes them.
 
-Configuration is stored in `~/.config/log-explorer-tui/`:
+### Files
 
-- `state.json` - Current project and last query
-- `history.json` - Query history (max 50 entries)
-- `preferences.json` - UI preferences and settings
-- `query_library.json` - Saved filter library
-- `query_cache.json` - Cached query results
+Stored in `~/.config/log-explorer-tui/` (or `$XDG_CONFIG_HOME/log-explorer-tui/`):
 
-## Architecture
+- `history.json`: queries you ran, used by `↑` in the editor
+- `state.json`: the last project used
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed system design and component hierarchy.
+Set `NO_COLOR=1` to turn colours off.
 
 ## Development
 
@@ -138,13 +200,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed system design and component 
 go build -o log-explorer ./cmd/main
 ```
 
-### Running Tests
+### Running tests
 
 ```bash
 go test ./...
 ```
 
-### Building Releases
+### Building releases
 
 ```bash
 # macOS
@@ -159,64 +221,26 @@ GOOS=linux GOARCH=arm64 go build -o log-explorer-linux-arm64 ./cmd/main
 GOOS=windows GOARCH=amd64 go build -o log-explorer-windows-amd64.exe ./cmd/main
 ```
 
-## Project Structure
+## Project structure
 
 ```
-.
-├── cmd/main/          # CLI entry point
-├── pkg/
-│   ├── auth/          # GCP authentication
-│   ├── config/        # Configuration and state management
-│   ├── gcp/           # GCP API integration
-│   ├── models/        # Data models
-│   ├── query/         # Query building and execution
-│   └── ui/            # TUI components
-├── ARCHITECTURE.md    # System design documentation
-└── go.mod            # Go module definition
+cmd/main/        flags, project discovery, wiring
+pkg/ui/          the Bubble Tea app: editor, table, entry view, pickers
+pkg/filterlang/  lexer, completion and a small evaluator for the filter language
+pkg/logsource/   Source interface, gcloud source, demo source, error classification
+pkg/config/      config, state and history files
+pkg/models/      shared data types
+pkg/auth, pkg/gcp, pkg/query   client library code, not used by the UI
 ```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit.
 
 ## Troubleshooting
 
-### "No project ID found"
-```bash
-# Set your default GCP project
-gcloud config set project YOUR_PROJECT_ID
-```
-
-### "Permission denied" when running downloaded binary
-```bash
-chmod +x log-explorer
-```
-
-### Query execution times out
-- Ensure your query is valid GCP Cloud Logging syntax
-- Check your network connection to GCP APIs
-- Try reducing the time range or adding more specific filters
-
-### Cannot find gcloud CLI
-```bash
-# Install gcloud SDK
-# macOS: brew install google-cloud-sdk
-# Linux: see https://cloud.google.com/sdk/docs/install
-
-gcloud --version  # Verify installation
-```
-
-## Contributing
-
-Contributions are welcome. Please open an issue or submit a pull request.
+- "gcloud not found": install the Google Cloud SDK and make sure `gcloud` is on `PATH`.
+- "Not authenticated": run `gcloud auth login`, then press `r`.
+- Queries are slow: narrow the time range with `t` or add filters. Cloud Logging scans the whole range.
 
 ## License
 
 MIT
-
-## Support
-
-For issues, questions, or feature requests, please open an issue on GitHub.
-
-## Credits
-
-Built with:
-- [Bubble Tea](https://github.com/charmbracelet/bubbletea) - TUI framework
-- [Charm Ecosystem](https://charm.sh/) - Terminal UI libraries
-- [Google Cloud Logging API](https://cloud.google.com/logging/docs) - GCP integration

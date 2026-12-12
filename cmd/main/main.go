@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/user/log-explorer-tui/pkg/config"
+	"github.com/user/log-explorer-tui/pkg/logsource"
 	"github.com/user/log-explorer-tui/pkg/models"
 	"github.com/user/log-explorer-tui/pkg/query"
 	"github.com/user/log-explorer-tui/pkg/ui"
@@ -21,6 +22,7 @@ import (
 
 func main() {
 	linkFlag := flag.String("link", "", "Load shared link/project:filter at startup")
+	demoFlag := flag.Bool("demo", false, "Use generated demo logs instead of gcloud")
 	flag.Parse()
 
 	// Phase 1: Bootstrap
@@ -53,6 +55,12 @@ func main() {
 			linkedQuery = queryFromLink
 			linkedFilterState = ui.NormalizeLoadedFilterState(filterFromLink)
 		}
+	}
+
+	var demo *logsource.Demo
+	if *demoFlag {
+		demo = logsource.NewDemo(time.Now())
+		appState.CurrentProject = logsource.DemoProject
 	}
 
 	// Attempt authentication / project resolution
@@ -139,6 +147,10 @@ func main() {
 
 	// Set up query executor that uses gcloud CLI
 	app.SetQueryExecutor(func(filter string) ([]models.LogEntry, error) {
+		if demo != nil {
+			page, err := demo.Query(context.Background(), logsource.Request{Project: appState.CurrentProject, Filter: filter, PageSize: 100})
+			return page.Entries, err
+		}
 		queryCtx, queryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer queryCancel()
 		project := strings.TrimSpace(appState.CurrentProject)

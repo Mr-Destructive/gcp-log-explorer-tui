@@ -110,3 +110,11 @@ func TestTimeRangeLabelAndFilter(t *testing.T) {
 		t.Errorf("custom: %q %q", r.Label(false), r.Filter(now))
 	}
 }
+
+func TestJSONLinesFormatsNumbersPlainly(t *testing.T) {
+	lines := jsonLines(map[string]any{"n": 1234567.0, "f": 0.25}, newTheme())
+	got := ansi.Strip(strings.Join(lines, "\n"))
+	if !strings.Contains(got, `"n": 1234567`) || !strings.Contains(got, `"f": 0.25`) {
+		t.Fatalf("got %s", got)
+	}
+}

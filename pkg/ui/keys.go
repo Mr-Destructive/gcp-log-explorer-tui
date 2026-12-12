@@ -79,8 +79,6 @@ func (a *App) handleResultsKey(msg tea.KeyMsg) tea.Cmd {
 		return a.move(page)
 	case "pgup", "ctrl+b":
 		return a.move(-page)
-	case "ctrl+u":
-		return a.move(-page / 2)
 	case "home", "g":
 		return a.move(-len(a.entries))
 	case "end", "G":

@@ -283,7 +283,9 @@ func jsonLines(v any, th theme) []string {
 			walk(m, indent)
 		case string:
 			cur.WriteString(th.jsonString.Render(strconv.Quote(x)))
-		case float64, int, int64, json.Number:
+		case float64:
+			cur.WriteString(th.jsonNumber.Render(strconv.FormatFloat(x, 'f', -1, 64)))
+		case int, int64, json.Number:
 			cur.WriteString(th.jsonNumber.Render(fmt.Sprint(x)))
 		case bool:
 			cur.WriteString(th.jsonBool.Render(strconv.FormatBool(x)))

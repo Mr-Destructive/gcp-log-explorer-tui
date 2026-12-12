@@ -197,6 +197,59 @@ func TestGetQueryURL(t *testing.T) {
 	}
 }
 
+func TestDecodeAnyLinkConsoleURL(t *testing.T) {
+	slg := NewShareLinkGenerator("")
+	link := "https://console.cloud.google.com/logs/query?project=my-proj&query=severity%3DERROR"
+	query, _, err := slg.DecodeAnyLink(link)
+	if err != nil {
+		t.Fatalf("DecodeAnyLink failed: %v", err)
+	}
+	if query.Project != "my-proj" {
+		t.Fatalf("expected project my-proj, got %q", query.Project)
+	}
+	if query.Filter != "severity=ERROR" {
+		t.Fatalf("expected decoded filter severity=ERROR, got %q", query.Filter)
+	}
+}
+
+func TestDecodeAnyLinkProjectFilter(t *testing.T) {
+	slg := NewShareLinkGenerator("")
+	query, _, err := slg.DecodeAnyLink("my-proj:severity=ERROR")
+	if err != nil {
+		t.Fatalf("DecodeAnyLink failed: %v", err)
+	}
+	if query.Project != "my-proj" || query.Filter != "severity=ERROR" {
+		t.Fatalf("unexpected query decoded: %+v", query)
+	}
+}
+
+func TestDecodeAnyLinkConsoleURLWithFilterState(t *testing.T) {
+	slg := NewShareLinkGenerator("")
+	link := "https://console.cloud.google.com/logs/query?project=my-proj&query=severity%3DERROR&startTime=2026-01-01T00%3A00%3A00Z&endTime=2026-01-01T01%3A00%3A00Z&severity=ERROR%2CCRITICAL&severityMode=individual"
+	query, fs, err := slg.DecodeAnyLink(link)
+	if err != nil {
+		t.Fatalf("DecodeAnyLink failed: %v", err)
+	}
+	if query.Project != "my-proj" {
+		t.Fatalf("expected project my-proj, got %q", query.Project)
+	}
+	if query.Filter != "severity=ERROR" {
+		t.Fatalf("expected decoded filter severity=ERROR, got %q", query.Filter)
+	}
+	if fs.TimeRange.Start.IsZero() || fs.TimeRange.End.IsZero() {
+		t.Fatalf("expected decoded start/end times, got %+v", fs.TimeRange)
+	}
+	if fs.Severity.Mode != "individual" {
+		t.Fatalf("expected severity mode individual, got %q", fs.Severity.Mode)
+	}
+	if len(fs.Severity.Levels) != 2 || fs.Severity.Levels[0] != "ERROR" || fs.Severity.Levels[1] != "CRITICAL" {
+		t.Fatalf("unexpected severity levels: %+v", fs.Severity.Levels)
+	}
+	if fs.CustomFilters == nil {
+		t.Fatalf("expected customFilters map initialized")
+	}
+}
+
 func TestGenerateLinkWithSeverity(t *testing.T) {
 	slg := NewShareLinkGenerator("https://test.com")
 

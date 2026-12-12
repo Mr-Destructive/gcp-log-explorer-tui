@@ -143,10 +143,10 @@ func TestAppKeyBindings(t *testing.T) {
 			},
 		},
 		{
-			name: "s opens share modal",
+			name: "s opens share popup",
 			key:  "s",
 			checkResult: func(testApp *App) bool {
-				return testApp.state.UIState.ActiveModal == "share"
+				return testApp.activeModalName == "sharePopup"
 			},
 		},
 		{
@@ -898,6 +898,55 @@ func TestLogOrderToggle(t *testing.T) {
 	app = newModel.(*App)
 	if app.logOrder != "latest_bottom" {
 		t.Fatalf("expected log order latest_bottom after second f8, got %s", app.logOrder)
+	}
+}
+
+func TestApplyShareLink(t *testing.T) {
+	state := &models.AppState{
+		IsReady:        true,
+		CurrentProject: "old-project",
+		FilterState: models.FilterState{
+			TimeRange: models.TimeRange{
+				Start:  time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC),
+				End:    time.Date(2026, 1, 11, 0, 0, 0, 0, time.UTC),
+				Preset: "custom",
+			},
+			Severity: models.SeverityFilter{
+				Mode:   "individual",
+				Levels: []string{models.SeverityError},
+			},
+			CustomFilters: map[string]string{"team": "payments"},
+		},
+	}
+	app := NewApp(state)
+	link := "https://console.cloud.google.com/logs/query?project=new-project&query=severity%3DERROR"
+	if err := app.applyShareLink(link); err != nil {
+		t.Fatalf("applyShareLink failed: %v", err)
+	}
+	if app.state.CurrentProject != "new-project" {
+		t.Fatalf("expected project updated, got %q", app.state.CurrentProject)
+	}
+	if app.state.CurrentQuery.Filter != "severity=ERROR" {
+		t.Fatalf("expected filter updated, got %q", app.state.CurrentQuery.Filter)
+	}
+	if !app.state.FilterState.TimeRange.Start.IsZero() || !app.state.FilterState.TimeRange.End.IsZero() || app.state.FilterState.TimeRange.Preset != "" {
+		t.Fatalf("expected loaded link to clear existing time range, got %+v", app.state.FilterState.TimeRange)
+	}
+	if len(app.state.FilterState.Severity.Levels) != 0 || app.state.FilterState.Severity.MinLevel != "" || app.state.FilterState.Severity.Mode != "" {
+		t.Fatalf("expected loaded link to clear existing severity, got %+v", app.state.FilterState.Severity)
+	}
+	if app.state.FilterState.CustomFilters == nil {
+		t.Fatalf("expected customFilters map to remain initialized")
+	}
+}
+
+func TestSharePopupOpensFromS(t *testing.T) {
+	state := &models.AppState{IsReady: true}
+	app := NewApp(state)
+	newModel, _ := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	app = newModel.(*App)
+	if app.activeModalName != "sharePopup" {
+		t.Fatalf("expected sharePopup after s, got %s", app.activeModalName)
 	}
 }
 

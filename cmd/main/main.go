@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -19,6 +20,9 @@ import (
 )
 
 func main() {
+	linkFlag := flag.String("link", "", "Load shared link/project:filter at startup")
+	flag.Parse()
+
 	// Phase 1: Bootstrap
 	// Load configuration
 	cfg, err := config.LoadConfig()
@@ -35,16 +39,29 @@ func main() {
 	// Initialize app state
 	appState := initializeAppState(cfg, state)
 
-	// Attempt authentication
-	projectID := appState.CurrentProject
-	if projectID == "" {
-		projectID = os.Getenv("GOOGLE_CLOUD_PROJECT")
+	linkValue := strings.TrimSpace(*linkFlag)
+	linkedQuery := models.Query{}
+	linkedFilterState := models.FilterState{}
+	linkProvided := false
+	if linkValue != "" {
+		parser := ui.NewShareLinkGenerator("")
+		queryFromLink, filterFromLink, err := parser.DecodeAnyLink(linkValue)
+		if err != nil {
+			log.Printf("Warning: failed to parse --link: %v", err)
+		} else {
+			linkProvided = true
+			linkedQuery = queryFromLink
+			linkedFilterState = ui.NormalizeLoadedFilterState(filterFromLink)
+		}
 	}
 
-	// Try to get project from gcloud config if not set
-	if projectID == "" {
-		projectID = getGcloudProject()
-	}
+	// Attempt authentication / project resolution
+	projectID := resolveStartupProject(
+		appState.CurrentProject,
+		os.Getenv("GOOGLE_CLOUD_PROJECT"),
+		getGcloudProject(),
+		linkedQuery.Project,
+	)
 
 	if projectID == "" {
 		fmt.Println("Error: No project ID found.")
@@ -60,16 +77,27 @@ func main() {
 	appState.CurrentProject = projectID
 	appState.IsReady = true
 
-	// Save updated state
-	state.CurrentProject = projectID
-	if err := config.SaveState(state); err != nil {
-		log.Printf("Warning: Failed to save state: %v", err)
-	}
-
 	// Phase 2: Start TUI
 	// Build initial startup filter for the past day; execution happens in TUI Init().
 	oneDayAgo := time.Now().AddDate(0, 0, -1)
 	filter := fmt.Sprintf(`timestamp>="%s"`, oneDayAgo.Format(time.RFC3339))
+
+	if linkProvided {
+		if strings.TrimSpace(linkedQuery.Project) != "" {
+			appState.CurrentProject = strings.TrimSpace(linkedQuery.Project)
+		}
+		if strings.TrimSpace(linkedQuery.Filter) != "" {
+			filter = linkedQuery.Filter
+			appState.CurrentQuery.Filter = linkedQuery.Filter
+		}
+		appState.FilterState = linkedFilterState
+	}
+
+	// Save updated state after all startup overrides have been applied.
+	state.CurrentProject = appState.CurrentProject
+	if err := config.SaveState(state); err != nil {
+		log.Printf("Warning: Failed to save state: %v", err)
+	}
 
 	// Create and run the app
 	app := ui.NewApp(&appState)
@@ -158,6 +186,22 @@ func main() {
 		fmt.Printf("Error running app: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func resolveStartupProject(stateProject, envProject, gcloudProject, linkProject string) string {
+	if p := strings.TrimSpace(linkProject); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(stateProject); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(envProject); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(gcloudProject); p != "" {
+		return p
+	}
+	return ""
 }
 
 // getGcloudProject reads the default project from gcloud config

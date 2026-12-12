@@ -87,6 +87,10 @@ type App struct {
 	persistHistoryFn        func(filter, project string) error
 	persistLibraryFn        func([]config.SavedQueryRecord) error
 	persistCacheFn          func([]config.CachedQueryRecord) error
+	shareLinkGenerator      *ShareLinkGenerator
+	shareMenuCursor         int
+	linkInputValue          string
+	linkInputCursor         int
 }
 
 type queryResultMsg struct {
@@ -168,6 +172,10 @@ func NewApp(appState *models.AppState) *App {
 		persistHistoryFn:        nil,
 		persistLibraryFn:        nil,
 		persistCacheFn:          nil,
+		shareLinkGenerator:      NewShareLinkGenerator(""),
+		shareMenuCursor:         0,
+		linkInputValue:          "",
+		linkInputCursor:         0,
 	}
 }
 
@@ -561,6 +569,10 @@ func (a *App) View() string {
 		output = a.renderCenteredPopup(output, a.renderKeyModePopup())
 	case "timezonePopup":
 		output = a.renderCenteredPopup(output, a.renderTimezonePopup())
+	case "sharePopup":
+		output = a.renderCenteredPopup(output, a.renderSharePopup())
+	case "linkInputPopup":
+		output = a.renderCenteredPopup(output, a.renderLinkInputPopup())
 	}
 
 	return a.fitToViewport(output)
@@ -734,6 +746,81 @@ func (a *App) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.activeModalName = "none"
 		}
 		return a, nil
+	case "sharePopup":
+		switch msg.String() {
+		case "esc":
+			a.activeModalName = "none"
+		case "j", "down":
+			a.shareMenuCursor++
+			if a.shareMenuCursor > 2 {
+				a.shareMenuCursor = 2
+			}
+		case "k", "up":
+			a.shareMenuCursor--
+			if a.shareMenuCursor < 0 {
+				a.shareMenuCursor = 0
+			}
+		case "enter":
+			switch a.shareMenuCursor {
+			case 0:
+				a.copyCurrentQueryShareLink()
+				a.activeModalName = "none"
+			case 1:
+				a.copySelectedLogShareLink()
+				a.activeModalName = "none"
+			case 2:
+				a.activeModalName = "linkInputPopup"
+				a.linkInputCursor = len(a.linkInputValue)
+			}
+		}
+		return a, nil
+	case "linkInputPopup":
+		switch msg.String() {
+		case "esc":
+			a.activeModalName = "sharePopup"
+		case "ctrl+l":
+			a.linkInputValue = ""
+			a.linkInputCursor = 0
+		case "enter":
+			if err := a.applyShareLink(strings.TrimSpace(a.linkInputValue)); err != nil {
+				a.lastErr = "Load link failed: " + err.Error()
+				return a, nil
+			}
+			a.activeModalName = "none"
+			if a.queryExec != nil {
+				return a, a.executePrimaryQueryCmd(a.buildEffectiveFilter(a.state.CurrentQuery.Filter))
+			}
+		case "left":
+			if a.linkInputCursor > 0 {
+				a.linkInputCursor--
+			}
+		case "right":
+			if a.linkInputCursor < len(a.linkInputValue) {
+				a.linkInputCursor++
+			}
+		case "home":
+			a.linkInputCursor = 0
+		case "end":
+			a.linkInputCursor = len(a.linkInputValue)
+		case "backspace":
+			if a.linkInputCursor > 0 {
+				a.linkInputValue = a.linkInputValue[:a.linkInputCursor-1] + a.linkInputValue[a.linkInputCursor:]
+				a.linkInputCursor--
+			}
+		case "delete":
+			if a.linkInputCursor < len(a.linkInputValue) {
+				a.linkInputValue = a.linkInputValue[:a.linkInputCursor] + a.linkInputValue[a.linkInputCursor+1:]
+			}
+		default:
+			if msg.Type == tea.KeySpace {
+				a.insertLinkInput(" ")
+				return a, nil
+			}
+			if len(msg.Runes) > 0 {
+				a.insertLinkInput(string(msg.Runes))
+			}
+		}
+		return a, nil
 	case "help":
 		switch msg.String() {
 		case "esc", "?":
@@ -843,7 +930,7 @@ func (a *App) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.state.UIState.ActiveModal = "export"
 		return a, nil
 	case "s":
-		a.state.UIState.ActiveModal = "share"
+		a.openSharePopup()
 		return a, nil
 	case "m":
 		a.state.StreamState.Enabled = !a.state.StreamState.Enabled
@@ -2110,6 +2197,47 @@ func (a *App) renderTimezonePopup() string {
 	return sb.String()
 }
 
+func (a *App) renderSharePopup() string {
+	var sb strings.Builder
+	popupWidth := minInt(maxInt(54, a.width-36), 92)
+	sb.WriteString(a.popupTop(popupWidth, "SHARE / LOAD LINK"))
+	options := []string{
+		"Copy current result-set link",
+		"Copy selected log link",
+		"Load logs from pasted link",
+	}
+	for i, opt := range options {
+		prefix := "  "
+		if i == a.shareMenuCursor {
+			prefix = "▶ "
+		}
+		line := prefix + opt
+		if i == a.shareMenuCursor {
+			line = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colorSelectionFG)).Background(lipgloss.Color(colorSelectionBG)).Render(line)
+		}
+		sb.WriteString(a.popupLine(popupWidth, line))
+	}
+	sb.WriteString(a.popupSeparator(popupWidth, '━'))
+	sb.WriteString(a.popupLine(popupWidth, "j/k move | Enter select | Esc close"))
+	sb.WriteString(a.popupBottom(popupWidth, '━'))
+	return sb.String()
+}
+
+func (a *App) renderLinkInputPopup() string {
+	var sb strings.Builder
+	popupWidth := minInt(maxInt(70, a.width-20), 130)
+	sb.WriteString(a.popupTop(popupWidth, "LOAD FROM LINK"))
+	sb.WriteString(a.popupLine(popupWidth, "Paste a shared link or project:filter string"))
+	line := a.linkInputWithCursor()
+	for _, wrapped := range wrapMultiline(line, maxInt(20, popupWidth-6), 6) {
+		sb.WriteString(a.popupLine(popupWidth, wrapped))
+	}
+	sb.WriteString(a.popupSeparator(popupWidth, '━'))
+	sb.WriteString(a.popupLine(popupWidth, "Enter load | Esc back | Ctrl+L clears"))
+	sb.WriteString(a.popupBottom(popupWidth, '━'))
+	return sb.String()
+}
+
 func (a *App) applySelectedQueryHistoryEntry() (tea.Model, tea.Cmd) {
 	if len(a.queryHistory) == 0 {
 		a.lastErr = "Query history is empty"
@@ -2198,6 +2326,101 @@ func deriveQueryLibraryName(filter string) string {
 		return line
 	}
 	return "Saved query"
+}
+
+func (a *App) openSharePopup() {
+	a.activeModalName = "sharePopup"
+	a.shareMenuCursor = 0
+}
+
+func (a *App) insertLinkInput(s string) {
+	a.linkInputValue = a.linkInputValue[:a.linkInputCursor] + s + a.linkInputValue[a.linkInputCursor:]
+	a.linkInputCursor += len(s)
+}
+
+func (a *App) linkInputWithCursor() string {
+	idx := a.linkInputCursor
+	if idx < 0 {
+		idx = 0
+	}
+	if idx > len(a.linkInputValue) {
+		idx = len(a.linkInputValue)
+	}
+	return a.linkInputValue[:idx] + "│" + a.linkInputValue[idx:]
+}
+
+func (a *App) copyCurrentQueryShareLink() {
+	if a.shareLinkGenerator == nil {
+		a.shareLinkGenerator = NewShareLinkGenerator("")
+	}
+	query := models.Query{
+		Project: a.state.CurrentProject,
+		Filter:  sanitizeFilterForExecution(a.state.CurrentQuery.Filter),
+	}
+	link, err := a.shareLinkGenerator.GenerateLink(query, a.state.FilterState)
+	if err != nil {
+		a.lastErr = "Generate link failed: " + err.Error()
+		return
+	}
+	if err := copyTextToClipboard(link); err != nil {
+		a.lastErr = "Copy link failed: " + err.Error()
+		return
+	}
+	a.lastErr = "Copied result-set link"
+}
+
+func (a *App) copySelectedLogShareLink() {
+	entry := a.getSelectedLog()
+	if entry == nil {
+		a.lastErr = "No selected log"
+		return
+	}
+	if a.shareLinkGenerator == nil {
+		a.shareLinkGenerator = NewShareLinkGenerator("")
+	}
+	windowStart := a.displayTime(entry.Timestamp.Add(-2 * time.Minute)).UTC().Format(time.RFC3339)
+	windowEnd := a.displayTime(entry.Timestamp.Add(2 * time.Minute)).UTC().Format(time.RFC3339)
+	base := sanitizeFilterForExecution(a.state.CurrentQuery.Filter)
+	target := fmt.Sprintf("timestamp>=%q AND timestamp<=%q AND severity=%q", windowStart, windowEnd, entry.Severity)
+	if base != "" {
+		target = fmt.Sprintf("(%s) AND (%s)", base, target)
+	}
+	query := models.Query{
+		Project: a.state.CurrentProject,
+		Filter:  target,
+	}
+	link, err := a.shareLinkGenerator.GenerateLink(query, a.state.FilterState)
+	if err != nil {
+		a.lastErr = "Generate log link failed: " + err.Error()
+		return
+	}
+	if err := copyTextToClipboard(link); err != nil {
+		a.lastErr = "Copy link failed: " + err.Error()
+		return
+	}
+	a.lastErr = "Copied selected-log link"
+}
+
+func (a *App) applyShareLink(link string) error {
+	if strings.TrimSpace(link) == "" {
+		return fmt.Errorf("empty link")
+	}
+	if a.shareLinkGenerator == nil {
+		a.shareLinkGenerator = NewShareLinkGenerator("")
+	}
+	query, filterState, err := a.shareLinkGenerator.DecodeAnyLink(link)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(query.Project) != "" {
+		a.state.CurrentProject = strings.TrimSpace(query.Project)
+	}
+	if strings.TrimSpace(query.Filter) != "" {
+		a.state.CurrentQuery.Filter = query.Filter
+	}
+	a.state.FilterState = NormalizeLoadedFilterState(filterState)
+	a.lastErr = "Loaded query from link"
+	return nil
 }
 
 func (a *App) renderCenteredPopup(base, popup string) string {

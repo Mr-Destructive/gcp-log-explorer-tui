@@ -152,6 +152,7 @@ func (hm *HelpModal) getSections() []helpSection {
 			rows: [][2]string{
 				{"P", "Project selector popup"},
 				{"L", "Open query library popup"},
+				{"s", "Open share/load link menu"},
 				{"F6", "Open key mode dropdown"},
 				{"F7", "Open timezone dropdown"},
 				{"Ctrl+C", "Quit app"},
